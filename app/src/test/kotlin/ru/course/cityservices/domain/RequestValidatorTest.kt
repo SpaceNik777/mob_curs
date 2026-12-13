@@ -45,8 +45,8 @@ class RequestValidatorTest {
     }
 
     @Test
-    fun `незнакомая строка статуса не маппится`() {
-        assertNull(RequestStatus.fromTitle("Закрыта"))
-        assertEquals(RequestStatus.CREATED, RequestStatus.fromTitle("Создана"))
+    fun `незнакомый код статуса не маппится`() {
+        assertNull(RequestStatus.fromCode("CLOSED"))
+        assertEquals(RequestStatus.CREATED, RequestStatus.fromCode("CREATED"))
     }
 }

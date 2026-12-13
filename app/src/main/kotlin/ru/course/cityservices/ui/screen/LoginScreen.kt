@@ -17,6 +17,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,27 +28,51 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import ru.course.cityservices.core.ServiceLocator
+import ru.course.cityservices.core.LoginOutcome
+import ru.course.cityservices.core.SessionManager
+import ru.course.cityservices.ui.appViewModel
+import ru.course.cityservices.core.AppDependencies
 
-class LoginViewModel : ViewModel() {
+/**
+ * Результат входа живёт в состоянии ViewModel (ADR-001): переживает пересоздание
+ * экрана, навигация выполняется корневой композицией по изменению сессии.
+ */
+class LoginViewModel(private val sessions: SessionManager) : ViewModel() {
 
-    fun login(username: String, password: String, onResult: (String?) -> Unit) {
+    data class UiState(val loading: Boolean = false, val error: String? = null)
+
+    private val uiState = MutableStateFlow(UiState())
+
+    val state: StateFlow<UiState> = uiState.asStateFlow()
+
+    fun login(username: String, password: String) {
+        if (username.isBlank() || password.isBlank()) {
+            uiState.value = UiState(loading = false, error = "Заполните имя пользователя и пароль")
+
+            return
+        }
+
+        uiState.update { it.copy(loading = true, error = null) }
         viewModelScope.launch {
-            onResult(ServiceLocator.login(username = username, password = password))
+            val outcome = sessions.login(username = username, password = password)
+            val error = (outcome as? LoginOutcome.Rejected)?.message
+            uiState.update { it.copy(loading = false, error = error) }
         }
     }
 }
 
 @Composable
-fun LoginScreen(onLoggedIn: () -> Unit) {
-    val viewModel: LoginViewModel = viewModel()
+fun LoginScreen(dependencies: AppDependencies) {
+    val viewModel: LoginViewModel = appViewModel(dependencies = dependencies) { LoginViewModel(sessions = sessionManager) }
+    val state by viewModel.state.collectAsState()
 
     var username by remember { mutableStateOf(value = "") }
     var password by remember { mutableStateOf(value = "") }
-    var error by remember { mutableStateOf<String?>(value = null) }
-    var loading by remember { mutableStateOf(value = false) }
 
     Column(
         modifier = Modifier
@@ -89,33 +114,20 @@ fun LoginScreen(onLoggedIn: () -> Unit) {
         Spacer(modifier = Modifier.height(height = 16.dp))
         Button(
             modifier = Modifier.fillMaxWidth(),
-            onClick = {
-                if (username.isBlank() || password.isBlank()) {
-                    error = "Заполните имя пользователя и пароль"
-                } else {
-                    loading = true
-                    error = null
-
-                    viewModel.login(username = username, password = password) { result ->
-                        loading = false
-
-                        if (result == null) onLoggedIn() else error = result
-                    }
-                }
-            },
-            enabled = !loading,
+            onClick = { viewModel.login(username = username, password = password) },
+            enabled = !state.loading,
         ) {
-            if (loading) {
+            if (state.loading) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(size = 18.dp),
                     strokeWidth = 2.dp
                 )
                 Spacer(modifier = Modifier.width(width = 8.dp))
             }
-            Text(text = if (loading) "Выполняется вход…" else "Войти")
+            Text(text = if (state.loading) "Выполняется вход…" else "Войти")
         }
 
-        error?.let { text ->
+        state.error?.let { text ->
             Spacer(modifier = Modifier.height(height = 8.dp))
             Text(
                 text = text,

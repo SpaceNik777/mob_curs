@@ -18,51 +18,102 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import ru.course.cityservices.core.ServiceLocator
-import ru.course.cityservices.model.ServiceResponse
-import ru.course.cityservices.state.AppState
+import ru.course.cityservices.core.AppDependencies
+import ru.course.cityservices.core.SessionManager
+import ru.course.cityservices.core.SessionState
+import ru.course.cityservices.domain.ServiceInfo
+import ru.course.cityservices.ui.appViewModel
 import ru.course.cityservices.ui.component.ServiceCard
 
-class ServicesViewModel : ViewModel() {
+/**
+ * Экран владеет только своим состоянием: ошибки каталога больше не видны
+ * в истории и наоборот (устранение A15 первого этапа).
+ */
+class CatalogViewModel(
+    private val catalogService: ru.course.cityservices.core.CatalogService,
+    sessions: SessionManager,
+    requests: ru.course.cityservices.core.RequestService,
+    userId: Long,
+) : ViewModel() {
 
-    var services by mutableStateOf<List<ServiceResponse>>(value = emptyList())
-        private set
+    data class UiState(
+        val loading: Boolean = true,
+        val services: List<ServiceInfo> = emptyList(),
+        val error: String? = null,
+        val unread: Int = 0,
+    )
+
+    private val loaded = MutableStateFlow(UiState())
+
+    val displayName: String =
+        (sessions.observe().value as? SessionState.Active)?.info?.displayName ?: ""
+
+    val state: StateFlow<UiState> = combine(
+        loaded.asStateFlow(),
+        requests.observeUnreadCount(userId = userId),
+    ) { current, unread ->
+        current.copy(unread = unread)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = UiState(),
+    )
 
     fun load() {
+        loaded.update { it.copy(loading = true, error = null) }
         viewModelScope.launch {
-            ServiceLocator.loadServices()?.let { response -> services = response }
+            val services = catalogService.load()
+            loaded.update {
+                it.copy(
+                    loading = false,
+                    services = services.orEmpty(),
+                    error = if (services == null) "Не удалось загрузить каталог услуг" else null,
+                )
+            }
         }
     }
 }
 
 @Composable
 fun ServicesScreen(
-    onOpen: (ServiceResponse) -> Unit,
+    dependencies: AppDependencies,
+    userId: Long,
+    onOpen: (ServiceInfo) -> Unit,
     onRequests: () -> Unit,
     onNotifications: () -> Unit,
-    onLogout: () -> Unit
+    onLogout: () -> Unit,
 ) {
-    var loading by remember { mutableStateOf(value = true) }
-
-    LaunchedEffect(Unit) {
-        loading = true
-        ServiceLocator.loadServices()
-        loading = false
+    val viewModel: CatalogViewModel = appViewModel(
+        dependencies = dependencies,
+        key = "catalog_$userId",
+    ) {
+        CatalogViewModel(
+            catalogService = catalogService,
+            sessions = sessionManager,
+            requests = requestService,
+            userId = userId,
+        )
     }
+    val state by viewModel.state.collectAsState()
 
-    // Изменение любой из этих строк (имя, каталог, ошибки, уведомления) перерисовывает экран целиком
-    val services = AppState.services
-    val unread = AppState.notifications.count { item -> !item.isRead }
+    LaunchedEffect(userId) {
+        viewModel.load()
+    }
 
     Column(
         modifier = Modifier
@@ -72,7 +123,7 @@ fun ServicesScreen(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(weight = 1f)) {
                 Text(
-                    text = "Здравствуйте, ${AppState.username}",
+                    text = "Здравствуйте, ${viewModel.displayName}",
                     style = MaterialTheme.typography.headlineSmall,
                 )
                 Text(
@@ -99,11 +150,11 @@ fun ServicesScreen(
                 modifier = Modifier.weight(weight = 1f),
                 onClick = onNotifications,
             ) {
-                Text(text = if (unread > 0) "Уведомления ($unread)" else "Уведомления")
+                Text(text = if (state.unread > 0) "Уведомления (${state.unread})" else "Уведомления")
             }
         }
 
-        AppState.lastError?.let { message ->
+        state.error?.let { message ->
             Spacer(modifier = Modifier.height(height = 8.dp))
             Text(
                 text = message,
@@ -115,7 +166,7 @@ fun ServicesScreen(
         Spacer(modifier = Modifier.height(height = 12.dp))
 
         when {
-            loading -> {
+            state.loading -> {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -126,7 +177,7 @@ fun ServicesScreen(
                 }
             }
 
-            services.isEmpty() -> {
+            state.services.isEmpty() -> {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -139,20 +190,11 @@ fun ServicesScreen(
 
             else -> {
                 LazyColumn(modifier = Modifier.weight(weight = 1f)) {
-                    // Compose не понимает, какие элементы те же самые. Нужны ключи
-                    items(items = services) { service ->
+                    items(items = state.services, key = { service -> service.id }) { service ->
                         ServiceCard(
                             modifier = Modifier.padding(vertical = 6.dp),
                             service = service,
-                            onOpen = {
-                                // Аналитика вызывается прямо из клика в UI
-                                ServiceLocator.analytics.track(
-                                    event = "service_opened",
-                                    params = mapOf("id" to service.id.toString())
-                                )
-
-                                onOpen(service)
-                            },
+                            onOpen = onOpen,
                         )
                     }
                 }

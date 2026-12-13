@@ -15,15 +15,69 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import ru.course.cityservices.state.AppState
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import ru.course.cityservices.core.AppDependencies
+import ru.course.cityservices.domain.UserNotification
+import ru.course.cityservices.ui.appViewModel
 import ru.course.cityservices.util.TimeFormat
 
+/**
+ * Уведомления хранятся в базе с владельцем (ADR-005, ADR-006): отметка прочтения
+ * записывается через сервис и сразу видна всем подписчикам, включая счётчик
+ * непрочитанных на каталоге (устранение A06 первого этапа).
+ */
+class NotificationsViewModel(
+    private val dependencies: AppDependencies,
+    private val userId: Long,
+) : ViewModel() {
+
+    data class UiState(val notifications: List<UserNotification> = emptyList())
+
+    val state: StateFlow<UiState> = dependencies.requestService
+        .observeNotifications(userId = userId)
+        .map { notifications -> UiState(notifications = notifications) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = UiState(),
+        )
+
+    fun markRead(notification: UserNotification) {
+        viewModelScope.launch {
+            dependencies.requestService.markNotificationRead(
+                userId = userId,
+                notificationId = notification.id,
+            )
+        }
+    }
+}
+
 @Composable
-fun NotificationsScreen(onBack: () -> Unit) {
+fun NotificationsScreen(
+    dependencies: AppDependencies,
+    userId: Long,
+    onBack: () -> Unit,
+) {
+    val viewModel: NotificationsViewModel = appViewModel(
+        dependencies = dependencies,
+        key = "notifications_$userId",
+    ) {
+        NotificationsViewModel(dependencies = dependencies, userId = userId)
+    }
+    val state by viewModel.state.collectAsState()
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -41,12 +95,7 @@ fun NotificationsScreen(onBack: () -> Unit) {
         }
         Spacer(modifier = Modifier.height(8.dp))
 
-        // mutableStateListOf замечает добавление/удаление, но не замечает
-        // изменение поля isRead у существующего элемента - поэтому счетчик
-        // непрочитанных на экране каталога после клика не обновится
-        val notifications = AppState.notifications
-
-        if (notifications.isEmpty()) {
+        if (state.notifications.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -57,13 +106,12 @@ fun NotificationsScreen(onBack: () -> Unit) {
             }
         } else {
             LazyColumn(modifier = Modifier.weight(weight = 1f)) {
-                // Без key
-                items(items = notifications) { notification ->
+                items(items = state.notifications, key = { notification -> notification.id }) { notification ->
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 6.dp),
-                        onClick = { notification.isRead = true }
+                        onClick = { viewModel.markRead(notification = notification) }
                     ) {
                         Column(modifier = Modifier.padding(all = 16.dp)) {
                             Text(

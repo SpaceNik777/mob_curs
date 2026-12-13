@@ -1,27 +1,36 @@
 package ru.course.cityservices.network
 
-import android.util.Log
 import kotlinx.coroutines.delay
-import ru.course.cityservices.model.RequestResponse
-import ru.course.cityservices.model.ServiceResponse
+import java.io.File
 import java.io.IOException
 import kotlin.random.Random
 import kotlin.time.Clock
-import kotlin.time.Duration.Companion.days
-import kotlin.time.Duration.Companion.milliseconds
 
-// Фейковый «сервер». Симулирует задержки, периодические сбои и «жизнь» заявок
-// на стороне сервера (статусы меняются сами)
-//
-// Сбои детерминированы (общий счетчик вызовов):
-//   - каждый 5-й вызов createRequest: «сервер принял заявку, но ответ не дошёл»
-//     (заявка регистрируется на сервере, клиент получает IOException);
-//   - каждый 7-й вызов getServices падает;
-//   - каждый 11-й вызов login возвращает ошибку сервера;
-//   - каждый 13-й вызов getRequests падает.
-class FakeApi : CityApi {
-
-    private var calls = 0
+/**
+ * Фейковый «сервер». Симулирует задержки, периодические сбои и «жизнь» заявок.
+ *
+ * Контракт по ADR-002/006:
+ *  - createRequest идемпотентен по operationId: повтор возвращает уже созданную заявку;
+ *  - тайм-аут имитируется ПОСЛЕ фиксации заявки на сервере (ответ теряется, а не заявка);
+ *  - каждая строка несёт версию, увеличивающуюся при изменении статуса;
+ *  - статусы передаются устойчивыми кодами.
+ *
+ * Как настоящий сервер, состояние переживает перезапуск клиентского приложения:
+ * при передаче persistenceFile строки и счётчик идентификаторов хранятся в файле,
+ * поэтому идентификаторы не переиспользуются после перезапуска процесса (устранение
+ * взаимодействия A01: сброс памяти сервера против постоянной локальной базы).
+ *
+ * Сбои детерминированы (общий счётчик вызовов, сбрасывается при старте процесса):
+ *   - каждый 5-й вызов createRequest: сервер принял заявку, но ответ не дошёл;
+ *   - каждый 7-й вызов getServices падает;
+ *   - каждый 11-й вызов login возвращает ошибку сервера;
+ *   - каждый 13-й вызов getRequests падает.
+ */
+class FakeApi(
+    private val simulateDelays: Boolean = true,
+    private val random: Random = Random.Default,
+    persistenceFile: File? = null,
+) : CityApi {
 
     private data class DemoUser(val id: Long, val displayName: String, val password: String)
 
@@ -30,112 +39,191 @@ class FakeApi : CityApi {
     )
 
     private val services = listOf(
-        ServiceResponse(
-            id = 1L,
-            title = "Уборка снега",
-            description = "Сообщить о необходимости расчистки снега.",
-            category = "Дороги"
-        ),
-        ServiceResponse(
-            id = 2L,
-            title = "Освещение",
-            description = "Сообщить о неисправном уличном фонаре.",
-            category = "Дворы"
-        ),
-        ServiceResponse(
-            id = 3L,
-            title = "Дорожное покрытие",
-            description = "Сообщить о ямах и повреждениях дороги.",
-            category = "Дороги"
-        ),
-        ServiceResponse(
-            id = 4L,
-            title = "Вывоз мусора",
-            description = "Сообщить о переполненном контейнере.",
-            category = "Дворы"
-        ),
-        ServiceResponse(
-            id = 5L,
-            title = "Водоснабжение",
-            description = "Сообщить об утечке или отключении воды.",
-            category = "Коммуникации"
-        ),
-        ServiceResponse(
-            id = 6L,
-            title = "Благоустройство",
-            description = "Предложить улучшение двора или парка.",
-            category = "Дворы"
-        ),
-        ServiceResponse(
-            id = 7L,
-            title = "Парковки",
-            description = "Сообщить о нарушении правил парковки или разметки.",
-            category = "Транспорт"
-        ),
-        ServiceResponse(
-            id = 8L,
-            title = "Зелёные насаждения",
-            description = "Сообщить о повреждённом дереве или клумбе.",
-            category = "Дворы"
-        )
+        NetworkService(id = 1L, title = "Уборка снега", description = "Сообщить о необходимости расчистки снега.", category = "Дороги"),
+        NetworkService(id = 2L, title = "Освещение", description = "Сообщить о неисправном уличном фонаре.", category = "Дворы"),
+        NetworkService(id = 3L, title = "Дорожное покрытие", description = "Сообщить о ямах и повреждениях дороги.", category = "Дороги"),
+        NetworkService(id = 4L, title = "Вывоз мусора", description = "Сообщить о переполненном контейнере.", category = "Дворы"),
+        NetworkService(id = 5L, title = "Водоснабжение", description = "Сообщить об утечке или отключении воды.", category = "Коммуникации"),
+        NetworkService(id = 6L, title = "Благоустройство", description = "Предложить улучшение двора или парка.", category = "Дворы"),
+        NetworkService(id = 7L, title = "Парковки", description = "Сообщить о нарушении правил парковки или разметки.", category = "Транспорт"),
+        NetworkService(id = 8L, title = "Зелёные насаждения", description = "Сообщить о повреждённом дереве или клумбе.", category = "Дворы"),
     )
 
-    // Состояние сервера. Идентификаторы выдаёт сервер (100001, 100002, ...),
-    // поэтому они отличаются от локальных (System.currentTimeMillis())
-    private val serverRequests = mutableListOf<RequestResponse>()
+    private data class ServerRequest(
+        val serverId: Long,
+        val operationId: String,
+        val userId: Long,
+        val serviceId: Long,
+        var statusCode: String,
+        val comment: String,
+        val address: String,
+        val createdAtEpochMs: Long,
+        var version: Long,
+    )
+
+    // Состояние сервера. Идентификаторы выдаёт сервер и не переиспользуются:
+    // при первом старте база идентификаторов берётся от текущего времени,
+    // при последующих — из файла состояния
+    private val serverRequests = mutableListOf<ServerRequest>()
+    private val byOperationId = mutableMapOf<String, ServerRequest>()
     private var nextServerId = 100_001L
+    private var calls = 0
+
+    private data class DemoRow(
+        val serviceId: Long,
+        val statusCode: String,
+        val comment: String,
+        val address: String,
+        val daysAgo: Long,
+        val userId: Long,
+    )
+
+    private val demoRequests = listOf(
+        DemoRow(serviceId = 1L, statusCode = "IN_PROGRESS", comment = "Пункт у дома 12 не расчищен третий день.", address = "ул. Ленина, 12", daysAgo = 3L, userId = 1L),
+        DemoRow(serviceId = 2L, statusCode = "DONE", comment = "Фонарь у подъезда не горит с пятницы.", address = "ул. Ленина, 12", daysAgo = 6L, userId = 1L),
+        DemoRow(serviceId = 4L, statusCode = "ACCEPTED", comment = "Контейнер во дворе переполнен.", address = "пр. Мира, 4", daysAgo = 1L, userId = 1L),
+        DemoRow(serviceId = 3L, statusCode = "CREATED", comment = "Яма на выезде со двора, примерно 40 см.", address = "ул. Садовая, 3", daysAgo = 5L, userId = 2L),
+    )
+
+    private val stateFile: File? = persistenceFile
 
     init {
-        seedDemoRequests()
+        val restored = stateFile?.let { file -> restoreState(file) } == true
+
+        if (!restored) {
+            // База идентификаторов от времени: повторный запуск процесса
+            // не переиспользует идентификаторы, выданные ранее
+            nextServerId = 100_000L + System.currentTimeMillis() / 60_000L
+            seedDemoRequests()
+            persistState()
+        }
+    }
+
+    /**
+     * Сохранение состояния сервера: строки и счётчик идентификаторов
+     */
+    private fun persistState() {
+        val file = stateFile ?: return
+
+        val properties = java.util.Properties()
+        properties.setProperty("nextServerId", nextServerId.toString())
+
+        for (row in serverRequests) {
+            properties.setProperty(
+                "request.${row.serverId}",
+                listOf(
+                    row.serverId,
+                    row.operationId,
+                    row.userId,
+                    row.serviceId,
+                    row.statusCode,
+                    row.comment,
+                    row.address,
+                    row.createdAtEpochMs,
+                    row.version,
+                ).joinToString(SEPARATOR),
+            )
+        }
+
+        file.outputStream().use { stream -> properties.store(stream, "Fake server state") }
+    }
+
+    /**
+     * Восстановление состояния; возвращает true, если файл состояния прочитан
+     */
+    private fun restoreState(file: File): Boolean = try {
+        val properties = java.util.Properties()
+        file.inputStream().use { stream -> properties.load(stream) }
+
+        nextServerId = properties.getProperty("nextServerId")?.toLong() ?: return false
+
+        for (key in properties.stringPropertyNames()) {
+            if (!key.startsWith("request.")) continue
+
+            val parts = properties.getProperty(key).split(SEPARATOR)
+            if (parts.size != 9) continue
+
+            val row = ServerRequest(
+                serverId = parts[0].toLong(),
+                operationId = parts[1],
+                userId = parts[2].toLong(),
+                serviceId = parts[3].toLong(),
+                statusCode = parts[4],
+                comment = parts[5],
+                address = parts[6],
+                createdAtEpochMs = parts[7].toLong(),
+                version = parts[8].toLong(),
+            )
+            serverRequests += row
+            byOperationId[row.operationId] = row
+        }
+
+        serverRequests.isNotEmpty()
+    } catch (exception: Exception) {
+        false
     }
 
     private fun seedDemoRequests() {
-        val now = Clock.System.now()
+        val now = Clock.System.now().toEpochMilliseconds()
 
-        serverRequests += RequestResponse(
-            id = nextServerId++,
-            userId = 1L,
-            serviceId = 1L,
-            status = "В работе",
-            comment = "Пункт у дома 12 не расчищен третий день.",
-            address = "ул. Ленина, 12",
-            createdAt = now - 3.days
-        )
-        serverRequests += RequestResponse(
-            id = nextServerId++,
-            userId = 1L,
-            serviceId = 2L,
-            status = "Выполнена",
-            comment = "Фонарь у подъезда не горит с пятницы.",
-            address = "ул. Ленина, 12",
-            createdAt = now - 6.days
-        )
-        serverRequests += RequestResponse(
-            id = nextServerId++,
-            userId = 1L,
-            serviceId = 4L,
-            status = "Принята",
-            comment = "Контейнер во дворе переполнен.",
-            address = "пр. Мира, 4",
-            createdAt = now - 1.days
-        )
-        serverRequests += RequestResponse(
-            id = nextServerId++,
-            userId = 2L,
-            serviceId = 3L,
-            status = "Создана",
-            comment = "Яма на выезде со двора, примерно 40 см.",
-            address = "ул. Садовая, 3",
-            createdAt = now - 5.days
-        )
+        demoRequests.forEach { row ->
+            store(
+                operationId = "srv-demo-$nextServerId",
+                userId = row.userId,
+                serviceId = row.serviceId,
+                statusCode = row.statusCode,
+                comment = row.comment,
+                address = row.address,
+                createdAtEpochMs = now - row.daysAgo * 24 * 60 * 60 * 1000,
+            )
+        }
     }
 
-    override suspend fun login(username: String, password: String): AuthResponse {
-        delay(duration = LOGIN_DELAY.milliseconds)
+    private fun store(
+        operationId: String,
+        userId: Long,
+        serviceId: Long,
+        statusCode: String,
+        comment: String,
+        address: String,
+        createdAtEpochMs: Long,
+    ): ServerRequest {
+        val row = ServerRequest(
+            serverId = nextServerId++,
+            operationId = operationId,
+            userId = userId,
+            serviceId = serviceId,
+            statusCode = statusCode,
+            comment = comment,
+            address = address,
+            createdAtEpochMs = createdAtEpochMs,
+            version = 1L,
+        )
+        serverRequests += row
+        byOperationId[operationId] = row
+        persistState()
+
+        return row
+    }
+
+    private fun toNetwork(row: ServerRequest): NetworkRequest = NetworkRequest(
+        serverId = row.serverId,
+        operationId = row.operationId,
+        userId = row.userId,
+        serviceId = row.serviceId,
+        statusCode = row.statusCode,
+        comment = row.comment,
+        address = row.address,
+        createdAtEpochMs = row.createdAtEpochMs,
+        version = row.version,
+    )
+
+    override suspend fun login(username: String, password: String): NetworkAuth {
+        delayIfNeeded(LOGIN_DELAY)
         calls++
 
         if (calls % 11 == 0) {
-            return AuthResponse(
+            return NetworkAuth(
                 success = false,
                 userId = -1L,
                 displayName = "",
@@ -144,27 +232,17 @@ class FakeApi : CityApi {
         }
 
         val user = users[username.trim()]
-            ?: return AuthResponse(
-                success = false,
-                userId = -1L,
-                displayName = "",
-                error = "Неверное имя пользователя или пароль."
-            )
+            ?: return NetworkAuth(success = false, userId = -1L, displayName = "", error = "Неверное имя пользователя или пароль.")
 
         if (user.password != password) {
-            return AuthResponse(
-                success = false,
-                userId = -1L,
-                displayName = "",
-                error = "Неверное имя пользователя или пароль."
-            )
+            return NetworkAuth(success = false, userId = -1L, displayName = "", error = "Неверное имя пользователя или пароль.")
         }
 
-        return AuthResponse(success = true, userId = user.id, displayName = user.displayName)
+        return NetworkAuth(success = true, userId = user.id, displayName = user.displayName)
     }
 
-    override suspend fun getServices(): List<ServiceResponse> {
-        delay(duration = CATALOG_DELAY.milliseconds)
+    override suspend fun getServices(): List<NetworkService> {
+        delayIfNeeded(CATALOG_DELAY)
         calls++
 
         if (calls % 7 == 0) {
@@ -174,8 +252,8 @@ class FakeApi : CityApi {
         return services
     }
 
-    override suspend fun getRequests(userId: Long): List<RequestResponse> {
-        delay(REQUESTS_DELAY.milliseconds)
+    override suspend fun getRequests(userId: Long): List<NetworkRequest> {
+        delayIfNeeded(REQUESTS_DELAY)
         calls++
 
         if (calls % 13 == 0) {
@@ -183,60 +261,90 @@ class FakeApi : CityApi {
         }
 
         advanceStatuses()
-        return serverRequests.filter { request -> request.userId == userId }
+        return serverRequests
+            .filter { request -> request.userId == userId }
+            .map(::toNetwork)
     }
 
     override suspend fun createRequest(
         userId: Long,
         serviceId: Long,
         comment: String,
-        address: String
-    ): RequestResponse {
-        delay(duration = CREATE_DELAY.milliseconds)
+        address: String,
+        operationId: String,
+    ): NetworkRequest {
+        delayIfNeeded(CREATE_DELAY)
         calls++
 
+        // Идемпотентность: повтор с тем же ключом операции возвращает прежний результат
+        byOperationId[operationId]?.let { existing -> return toNetwork(existing) }
+
+        val createdAt = Clock.System.now().toEpochMilliseconds()
+
         if (calls % 5 == 0) {
-            // Имитация сервер принял заявку, но ответ не дошёл до клиента.
-            // Заявка регистрируется на сервере, клиент видит ошибку и сохраняет
-            // локальную копию с другим id - источник дублей при синхронизации
-            serverRequests += RequestResponse(
-                id = nextServerId++,
+            // Сервер принимает и фиксирует заявку, но ответ не доходит до клиента
+            store(
+                operationId = operationId,
                 userId = userId,
                 serviceId = serviceId,
-                status = "Создана",
+                statusCode = "CREATED",
                 comment = comment,
                 address = address,
-                createdAt = Clock.System.now(),
+                createdAtEpochMs = createdAt,
             )
 
             throw IOException("Тайм-аут запроса")
         }
 
-        val created = RequestResponse(
-            id = nextServerId++,
-            userId = userId,
-            serviceId = serviceId,
-            status = "Создана",
-            comment = comment,
-            address = address,
-            createdAt = Clock.System.now(),
+        return toNetwork(
+            store(
+                operationId = operationId,
+                userId = userId,
+                serviceId = serviceId,
+                statusCode = "CREATED",
+                comment = comment,
+                address = address,
+                createdAtEpochMs = createdAt,
+            )
         )
-        serverRequests += created
-
-        return created
     }
 
-    // Эмитация жизни на сервере - часть заявок переходит в следующий статус
+    // Эмуляция жизни на сервере - часть заявок переходит в следующий статус.
+    // Каждое изменение увеличивает версию строки (ADR-006).
     private fun advanceStatuses() {
-        val order = listOf("Создана", "Принята", "В работе", "Выполнена")
+        val order = listOf("CREATED", "ACCEPTED", "IN_PROGRESS", "DONE")
 
-        for (i in serverRequests.indices) {
-            val current = serverRequests[i]
-            val index = order.indexOf(current.status)
-            if (index in 0 until order.lastIndex && Random.nextFloat() < 0.35f) {
-                serverRequests[i] = current.copy(status = order[index + 1])
+        for (index in serverRequests.indices) {
+            val row = serverRequests[index]
+            val position = order.indexOf(row.statusCode)
+
+            if (position in 0 until order.lastIndex && random.nextFloat() < 0.35f) {
+                row.statusCode = order[position + 1]
+                row.version += 1
             }
         }
+
+        persistState()
+    }
+
+    /**
+     * Тестовый хук: детерминированный перевод всех незавершённых заявок на следующий статус
+     */
+    fun advanceStatusesForTesting(force: Boolean = false) {
+        val order = listOf("CREATED", "ACCEPTED", "IN_PROGRESS", "DONE")
+
+        for (row in serverRequests) {
+            val position = order.indexOf(row.statusCode)
+
+            if (position in 0 until order.lastIndex && (force || Random.nextFloat() < 0.35f)) {
+                row.statusCode = order[position + 1]
+                row.version += 1
+            }
+        }
+    }
+
+    private suspend fun delayIfNeeded(millis: Long) {
+        if (simulateDelays) delay(millis)
     }
 
     companion object {
@@ -248,5 +356,7 @@ class FakeApi : CityApi {
         const val REQUESTS_DELAY = 600L
 
         const val CREATE_DELAY = 900L
+
+        private const val SEPARATOR = "\u001F"
     }
 }
